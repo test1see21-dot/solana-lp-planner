@@ -132,6 +132,13 @@ export interface BacktestInput {
   lpFeeRate: number;    // fee rate that goes to LPs (e.g. 0.0025 * 0.88)
   /** optional concentrated range multiplier m: range [P0/m, P0*m]. */
   rangeMult?: number;
+  /** Measured concentration of the pool's active liquidity vs a full-range position of the same TVL
+   *  (see poolConcentration). When given, fee share = your liquidity ÷ (pool active liquidity + yours):
+   *    full range:   D / (c·TVL + D)
+   *    range m:      e·D / (c·TVL + e·D),  e = capitalEfficiency(m), only while in range.
+   *  When omitted, the pool is treated as if all its liquidity were full range (exact for constant-product
+   *  pools; an upper bound on fees for concentrated pools). */
+  poolEfficiency?: number;
 }
 
 export interface BacktestPoint {
@@ -173,7 +180,7 @@ export interface BacktestResult {
  *  capital-efficiency factor while price is in range and 0 outside; value follows the exact CLMM formula.
  */
 export function backtest(inp: BacktestInput): BacktestResult {
-  const { bars, depositUsd, tvlUsd, lpFeeRate, rangeMult } = inp;
+  const { bars, depositUsd, tvlUsd, lpFeeRate, rangeMult, poolEfficiency } = inp;
   if (bars.length < 2) throw new Error('need at least 2 bars');
   if (!(depositUsd > 0)) throw new Error('deposit must be > 0');
   const b0 = bars[0];
@@ -188,6 +195,9 @@ export function backtest(inp: BacktestInput): BacktestResult {
     L = depositUsd / b0.pQ / valueQuotePerL;
     eff = capitalEfficiency(rangeMult);
   }
+  const c = poolEfficiency != null && poolEfficiency > 0 ? poolEfficiency : null;
+  // fee share of the liquidity that is active at the current price
+  const feeShare = c == null ? share * (L > 0 ? eff : 1) : (eff * depositUsd) / (c * tvlUsd + eff * depositUsd);
 
   const points: BacktestPoint[] = [];
   let fees = 0, inRangeBars = 0;
@@ -203,8 +213,7 @@ export function backtest(inp: BacktestInput): BacktestResult {
       lp = depositUsd * cpmmValueRatio(b0.pB, b0.pQ, b.pB, b.pQ);
     }
     if (i > 0) {
-      const mult = L > 0 ? (inRange ? eff : 0) : 1;
-      fees += b.volUsd * lpFeeRate * share * mult;
+      fees += L > 0 && !inRange ? 0 : b.volUsd * lpFeeRate * feeShare;
       if (inRange) inRangeBars++;
     }
     points.push({ t: b.t, hodl, lp, fees, net: lp + fees, il: lp / hodl - 1, inRange });
@@ -213,7 +222,7 @@ export function backtest(inp: BacktestInput): BacktestResult {
   const days = (bars[bars.length - 1].t - b0.t) / 86400;
   const res: BacktestResult = {
     points,
-    share,
+    share: c == null ? share : feeShare,
     feesUsd: last.fees,
     ilUsd: last.lp - last.hodl,
     ilPct: last.il,
@@ -231,6 +240,16 @@ export function backtest(inp: BacktestInput): BacktestResult {
     res.efficiency = eff;
   }
   return res;
+}
+
+/** Concentration of a CLMM pool: active liquidity L (raw, as stored on-chain) divided by the liquidity a
+ *  full-range x·y=k position holding the whole TVL would have, L_full = √(x·y) with x, y the raw token
+ *  amounts of a 50/50 split of TVL. 1 = like a constant-product pool; 10 = active liquidity is 10× deeper,
+ *  so a full-range LP earns ~1/10 of the average-LP fee APR. */
+export function poolConcentration(activeL: number, tvlUsd: number, pBUsd: number, pQUsd: number, decBase: number, decQuote: number): number {
+  if (!(activeL > 0 && tvlUsd > 0 && pBUsd > 0 && pQUsd > 0)) return NaN;
+  const x = (tvlUsd / 2 / pBUsd) * 10 ** decBase, y = (tvlUsd / 2 / pQUsd) * 10 ** decQuote;
+  return activeL / Math.sqrt(x * y);
 }
 
 /** Merge base/quote USD OHLCV lists (GeckoTerminal format [t,o,h,l,c,v]) into aligned bars, ascending. */

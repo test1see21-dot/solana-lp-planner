@@ -1,0 +1,8 @@
+# Deploy:  npx wrangler deploy   (needs your own free Cloudflare account; nothing secret is required)
+name = "lp-planner-blink"
+main = "action.ts"
+compatibility_date = "2026-12-01"
+
+[vars]
+CLUSTER = "devnet"          # "mainnet-beta" to record receipts on mainnet
+APP_URL = "https://test1see21-dot.github.io/solana-lp-planner/"

@@ -111,7 +111,7 @@
           <div id="sizing" class="sizing"></div>
         </div>
 
-        <div class="card results">
+        <div class="card results" id="resultsCard">
           <h3>Backtest result <span class="muted small" id="btWindow"></span></h3>
           <div id="kpis" class="kpis"></div>
           <div class="chart-box"><canvas id="valueChart" aria-label="Position value over time"></canvas></div>
@@ -133,6 +133,60 @@
         </div>
 
       </div>
+
+      <nav class="subnav" aria-label="Plan sections">
+        <a href="#resultsCard">Backtest</a><a href="#rangeCard">Range optimizer</a><a href="#mcCard">Monte-Carlo</a><a href="#graveCard">Graveyard</a><a href="#explainCard">Explain</a><a href="#receiptCard">On-chain receipt</a>
+      </nav>
+
+      <div class="grid2">
+        <div class="card" id="rangeCard">
+          <h3>Range optimizer <span class="badge assumed">approximation</span></h3>
+          <p class="muted small">Concentrated liquidity (Orca Whirlpool, Raydium CLMM, Meteora DLMM): every range width from ±2 % to ±200 % is replayed over <b>every rolling window</b> of the pool's last 100 daily candles. Bars show the 10–90 % band of LP+fees vs HODL across windows, the line the median.</p>
+          <div id="rangeOut" class="out"><div class="skel-block"></div></div>
+          <div class="chart-box mid"><canvas id="rangeChart" aria-label="Range width vs result"></canvas></div>
+          <details class="assumptions"><summary>Table</summary><div class="table-wrap"><table id="rangeTable"><thead><tr><th>Range</th><th class="num">Fee multiplier</th><th class="num">Median vs HODL</th><th class="num">10–90 % band</th><th class="num">Median fees</th><th class="num">Median IL</th><th class="num">Time in range</th></tr></thead><tbody></tbody></table></div></details>
+          <div id="rangeAssumptions" class="assumption-strip"></div>
+          <div class="attribution">Price &amp; volume history: <a href="https://www.geckoterminal.com/?utm_source=solana-lp-planner&utm_medium=referral" target="_blank" rel="noopener">GeckoTerminal</a> OHLCV · Powered by <a href="https://www.coingecko.com/en/api/?utm_source=solana-lp-planner&utm_medium=referral" target="_blank" rel="noopener">CoinGecko API</a></div>
+        </div>
+        <div class="card" id="mcCard">
+          <h3>Monte-Carlo forward risk</h3>
+          <p class="muted small">1,000 seeded price paths (geometric Brownian motion) for both tokens, with each token's daily volatility and their correlation measured from the pool's last 90 days; daily volume drawn from the same history. Each path runs through the same backtest engine.</p>
+          <div id="mcKpis" class="kpis three"><div class="skel-block"></div></div>
+          <div class="chart-box mid"><canvas id="mcChart" aria-label="Distribution of simulated outcomes"></canvas></div>
+          <div id="mcAssumptions" class="assumption-strip"></div>
+          <div class="attribution">Volatility, correlation &amp; volume from: <a href="https://www.geckoterminal.com/?utm_source=solana-lp-planner&utm_medium=referral" target="_blank" rel="noopener">GeckoTerminal</a> OHLCV · Powered by <a href="https://www.coingecko.com/en/api/?utm_source=solana-lp-planner&utm_medium=referral" target="_blank" rel="noopener">CoinGecko API</a></div>
+        </div>
+      </div>
+
+      <div class="card" id="graveCard">
+        <div class="card-head"><h3>Graveyard — survivorship check</h3><button id="graveBtn" class="btn small">Scan the graveyard</button></div>
+        <p class="muted small">A list ranked by TVL only shows the pools that survived. This scans up to 60 pools CoinGecko indexes for the same pair and flags the ones that died, then replays what a $1,000 full-range LP who entered at each dead pool's busiest week holds today.</p>
+        <div id="graveOut" class="out"></div>
+        <div class="muted small" id="graveRules"></div>
+        <div class="attribution">Pool index &amp; history: <a href="https://www.coingecko.com/en/api/?utm_source=solana-lp-planner&utm_medium=referral" target="_blank" rel="noopener">Data provided by CoinGecko</a> (on-chain search, pools &amp; OHLCV endpoints)</div>
+      </div>
+
+      <div class="grid2">
+        <div class="card" id="explainCard">
+          <div class="card-head"><h3>Explain this plan</h3>
+            <div class="seg small-seg" id="langSeg" role="group" aria-label="Language"><button type="button" data-lang="en" class="on" aria-pressed="true">English</button><button type="button" data-lang="fa" aria-pressed="false">فارسی</button></div>
+          </div>
+          <div id="explainOut" class="explain" aria-live="polite"><div class="skel-block"></div></div>
+          <div class="muted small">Written by fixed rules from the numbers on this page — no AI model, no API key. Verdict: red risk flag → avoid; amber flag, or simulated P(loss) &gt; 50 %, or median outcome &lt; 0 → caution.</div>
+          <div class="attribution">Numbers derived from <a href="https://www.coingecko.com/en/api/?utm_source=solana-lp-planner&utm_medium=referral" target="_blank" rel="noopener">CoinGecko API</a> data</div>
+        </div>
+        <div class="card" id="receiptCard">
+          <h3>On-chain plan receipt <span class="badge on-chain">Solana Memo</span></h3>
+          <p class="muted small">Optional. Writes this plan's key numbers to Solana with the Memo program, signed by your wallet, so anyone can verify later what you planned and when. No tokens move — you only pay the network fee (5,000 lamports). Simulate first to see exactly what the chain will do.</p>
+          <div class="seg" id="clusterSeg" role="group" aria-label="Network"><button type="button" data-cluster="devnet" class="on" aria-pressed="true">Devnet (free test SOL)</button><button type="button" data-cluster="mainnet-beta" aria-pressed="false">Mainnet</button></div>
+          <label class="memo-label">Memo that will be written <pre id="memoPreview" class="memo" tabindex="0"></pre></label>
+          <div class="inline wrap">
+            <button id="simBtn" class="btn" type="button">Simulate on-chain</button>
+            <button id="signBtn" class="btn primary" type="button">Sign &amp; record with wallet</button>
+          </div>
+          <div id="receiptOut" class="receipt-out" aria-live="polite"></div>
+        </div>
+      </div>
     </section>
 
     <section class="card about">
@@ -145,6 +199,9 @@
         <li><b>Impermanent loss</b> = 2√r ÷ (1 + r) − 1, where r = price of base in quote at t ÷ at entry.</li>
         <li><b>Max drawdown</b> = worst peak-to-trough fall of (LP value + fees).</li>
         <li><b>Volatility</b> = stdev of daily log returns of the pair price × √365; expected full-range IL drag ≈ σ²/8 per year.</li>
+        <li><b>Range optimizer</b>: for widths w ∈ {2 %, 5 %, … 200 %, full}, the concentrated backtest below is run on every rolling window (length = backtest period, max 30 days) of the last 100 daily candles; median, 10th and 90th percentile of (LP + fees) ÷ HODL − 1 are reported. Best = highest median; robust = highest 10th percentile.</li>
+        <li><b>Monte-Carlo</b>: ln p<sub>t+1</sub> = ln p<sub>t</sub> − σ²/2 + σ·Z per token (zero expected USD return), Z<sub>Q</sub> = ρ·Z<sub>B</sub> + √(1−ρ²)·Z₂, σ and ρ from daily log returns (90 d), volume bootstrapped from history, 1,000 paths, seed 42. P(loss) = share of paths ending below the deposit.</li>
+        <li><b>Graveyard</b>: drained = TVL &lt; $1k; ghost = TVL ≥ $10k with 24 h volume &lt; 0.2 % of TVL; collapsed = last-7-day volume &lt; 10 % of the pool's best 7-day volume (≥ $10k); impostor = a token uses a major symbol with another mint. "What LPs hold" = full-range LP value since the close of the busiest week's first candle (fees excluded).</li>
         <li><b>Concentrated estimate</b> (optional, approximation): range [P₀/m, P₀·m], exact CLMM position value, fees × capital efficiency 1/(1 − 1/√m) while in range, 0 outside. Treat as an upper bound.</li>
       </ul>
       <p class="muted small">Not modelled: swap/priority fees, rent, rebalancing, compounding, Meteora's dynamic fee (so DLMM fees are a lower bound), MEV / LVR beyond the volatility estimate, other LPs entering or leaving. Past performance does not predict future returns. Not financial advice.</p>
@@ -159,7 +216,7 @@
   <dialog id="walletDialog">
     <form method="dialog" class="dlg">
       <h3>Connect a Solana wallet</h3>
-      <p class="muted small">Read-only: the app only asks for your public key and reads balances. It never requests a signature or a transaction.</p>
+      <p class="muted small">Connecting only shares your public key; balances are read from Solana mainnet. The app asks for a signature only if you choose to record an on-chain plan receipt, and your wallet shows it to you first.</p>
       <div id="walletList" class="wallet-list"></div>
       <div class="divider">or watch an address (read-only)</div>
       <div class="inline">

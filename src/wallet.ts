@@ -1,11 +1,24 @@
 /**
  * Wallet connection via the Wallet Standard (Phantom, Solflare, Backpack… all register themselves),
  * with a fallback to the legacy injected providers (window.phantom.solana / window.solflare).
- * Read-only: we only request the public key. No signing.
+ * Connecting only requests the public key. The one optional signature is the opt-in "plan receipt"
+ * Memo transaction (src/lib/memo.ts), which the user reviews and approves in their wallet.
  */
 import { getWallets } from '@wallet-standard/app';
+import { base58Encode } from './lib/solana';
+import type { Cluster } from './lib/memo';
 
-export interface WalletOption { name: string; icon?: string; connect: () => Promise<string>; disconnect?: () => Promise<void> }
+export interface WalletOption {
+  name: string;
+  icon?: string;
+  connect: () => Promise<string>;
+  disconnect?: () => Promise<void>;
+  /** Sign the wire transaction (one empty signature slot) and either send it (returns base58 signature)
+   *  or return the signed bytes for the app to broadcast. */
+  sign?: (tx: Uint8Array, message: Uint8Array, cluster: Cluster) => Promise<{ signature?: string; signed?: Uint8Array }>;
+}
+
+const chainOf = (c: Cluster) => (c === 'devnet' ? 'solana:devnet' : 'solana:mainnet');
 
 export function detectWallets(): WalletOption[] {
   const out: WalletOption[] = [];
@@ -14,19 +27,34 @@ export function detectWallets(): WalletOption[] {
     const { get } = getWallets();
     for (const w of get()) {
       const isSolana = w.chains.some((c) => c.startsWith('solana:'));
-      const connectFeat = (w.features as any)['standard:connect'];
+      const f = w.features as any;
+      const connectFeat = f['standard:connect'];
       if (!isSolana || !connectFeat) continue;
       seen.add(w.name.toLowerCase());
+      let account: any = null;
       out.push({
         name: w.name,
         icon: w.icon,
         connect: async () => {
           const { accounts } = await connectFeat.connect();
-          const acc = accounts?.[0] ?? w.accounts[0];
-          if (!acc) throw new Error('Wallet returned no account');
-          return acc.address;
+          account = accounts?.[0] ?? w.accounts[0];
+          if (!account) throw new Error('Wallet returned no account');
+          return account.address;
         },
-        disconnect: async () => { await (w.features as any)['standard:disconnect']?.disconnect?.(); },
+        disconnect: async () => { await f['standard:disconnect']?.disconnect?.(); },
+        sign: async (tx, _msg, cluster) => {
+          if (!account) throw new Error('Wallet not connected');
+          const chain = chainOf(cluster);
+          if (f['solana:signAndSendTransaction']) {
+            const [r] = await f['solana:signAndSendTransaction'].signAndSendTransaction({ account, chain, transaction: tx });
+            return { signature: base58Encode(r.signature) };
+          }
+          if (f['solana:signTransaction']) {
+            const [r] = await f['solana:signTransaction'].signTransaction({ account, chain, transaction: tx });
+            return { signed: r.signedTransaction };
+          }
+          throw new Error(`${w.name} does not support signing transactions`);
+        },
       });
     }
   } catch { /* wallet-standard unavailable */ }
@@ -42,6 +70,11 @@ export function detectWallets(): WalletOption[] {
         return pk.toString();
       },
       disconnect: async () => { await prov.disconnect?.(); },
+      sign: prov.request ? async (_tx, msg) => {
+        // legacy provider API: the message is passed base58-encoded
+        const r = await prov.request({ method: 'signAndSendTransaction', params: { message: base58Encode(msg) } });
+        return { signature: r?.signature };
+      } : undefined,
     });
   }
   return out;

@@ -4,10 +4,16 @@ import {
 } from 'chart.js';
 import { CoinGeckoClient, PoolRow, normalisePools, ohlcvList, ApiError, KeyKind } from './lib/coingecko';
 import { DEX_ASSUMPTIONS, FeeInfo, assumedFee, assumptionFor, isSupportedDex, lpFeeRate } from './lib/fees';
-import { Bar, backtest, BacktestResult, feeApr, mergeOhlcv, poolShare, volatilityDrag } from './lib/math';
+import { Bar, backtest, BacktestResult, feeApr, mergeOhlcv, poolShare, volatilityDrag, poolConcentration } from './lib/math';
 import { assessRisk, KNOWN_MINTS, Light, lightRank } from './lib/risk';
-import { onchainFee, onchainFees, getMintInfo, getBalances, holdingOf, isSolanaAddress, WalletBalances, DEFAULT_RPC } from './lib/solana';
-import { detectWallets, INSTALL_LINKS } from './wallet';
+import { clmmLiquidity, onchainFee, onchainFees, getMintInfo, getBalances, holdingOf, isSolanaAddress, WalletBalances, DEFAULT_RPC } from './lib/solana';
+import { detectWallets, INSTALL_LINKS, WalletOption } from './wallet';
+import { monteCarlo, rangeSweep, histogram, McResult, SweepResult } from './lib/sim';
+import { classifySnapshot, volumeCollapse, lpSince, summarise, FATE_TEXT, GRAVE, Fate, GraveSummary } from './lib/graveyard';
+import { explainPlan, Lang } from './lib/explain';
+import { isoUtc, buildMemoMessage, unsignedTransaction, planMemo, CLUSTER_RPC, Cluster, explorerTx, MEMO_PROGRAM } from './lib/memo';
+import { rpc } from './lib/solana';
+import { impersonations } from './lib/risk';
 
 Chart.register(LineController, LineElement, PointElement, LinearScale, CategoryScale, Filler, Legend, Tooltip, BarController, BarElement);
 Chart.defaults.color = '#8b97ad';
@@ -53,6 +59,8 @@ interface PoolState extends PoolRow {
   rowLight?: Light;
   rowWhy?: string;
   feePending?: boolean;        // on-chain fee lookup still running
+  poolEff?: number | null;     // measured concentration of active liquidity (1 = constant product); null = unknown
+  poolEffNote?: string;
 }
 
 const settings = {
@@ -60,7 +68,9 @@ const settings = {
   key: localStorage.getItem('lp.key') || '',
 };
 let client = new CoinGeckoClient({ kind: settings.kind, key: settings.key });
+const onStale = (at: number) => setStatus(`CoinGecko is rate-limiting this connection — showing cached CoinGecko data from ${new Date(at).toLocaleString()}.`);
 client.onStatus = (m) => { if (m) setStatus(m); };
+client.onStale = onStale;
 
 let pools: PoolState[] = [];
 let selected: PoolState | null = null;
@@ -178,6 +188,7 @@ async function loadPoolsFromRows(rows: PoolRow[], seq: number, title: string) {
   markBest();
   renderPools();
   setStatus('');
+  if (bestAddr && !selected) client.ohlcv(bestAddr, 'day', 100, 'quote').catch(() => {});
 }
 
 function rowRisk(p: PoolState): Light {
@@ -203,8 +214,8 @@ function renderPools() {
   const tb = $('poolsTable').querySelector('tbody')!;
   tb.innerHTML = pools.map((p) => {
     const age = p.createdAt ? Math.floor((Date.now() - p.createdAt) / 86_400_000) : null;
-    const pend = '<span class="pending">…</span>';
-    return `<tr data-addr="${p.address}" class="${selected?.address === p.address ? 'sel' : ''}">
+    const pend = '<span class="skel" aria-label="loading"></span>';
+    return `<tr data-addr="${p.address}" tabindex="0" aria-label="Plan ${esc(p.name)} on ${esc(p.dexName)}" class="${selected?.address === p.address ? 'sel' : ''}">
       <td><span class="dex"><span class="dot" style="background:${dexColor(p.dexId)}"></span>${esc(p.dexName)}</span></td>
       <td><b>${esc(p.name)}</b> ${p.address === bestAddr ? '<span class="badge best" title="Highest 7d fee APR among the lowest-risk pools (no red flags)">top pick</span>' : ''}<div class="muted small mono">${short(p.address)}</div></td>
       <td>${p.feePending ? '<span class="pending">reading on-chain…</span>' : `${(p.fee.swapFee * 100).toFixed(p.fee.swapFee < 0.001 ? 3 : 2)}%<span class="badge ${p.fee.source}" title="${esc(p.fee.note)}">${p.fee.source}</span>`}</td>
@@ -227,6 +238,8 @@ async function selectPool(addr: string, opts: { run?: boolean } = { run: true })
   if (!p) return;
   selected = p;
   feeOverride = null;
+  lastBt = null; lastMc = null; lastSweep = null; lastRisk = null;
+  if (graveFor !== pairKey(p)) { lastGrave = null; $('graveOut').innerHTML = ''; }
   renderPools();
   $('planSection').classList.remove('hidden');
   $('planDex').textContent = `${p.dexName} · ${assumptionFor(p.dexId).label}`;
@@ -277,6 +290,35 @@ async function loadDailyBars(p: PoolState): Promise<Bar[]> {
   return mergeOhlcv(complete(ohlcvList(b), 86400), complete(ohlcvList(q), 86400));
 }
 
+const CPMM_DEXES = ['raydium', 'raydium-cp', 'raydium-cpmm', 'raydium-cp-swap', 'meteora-damm', 'meteora-damm-v2', 'meteora-dyn', 'pumpswap'];
+const isCpmm = (dexId: string) => CPMM_DEXES.includes(dexId);
+
+/** Measure how concentrated the pool's active liquidity is (on-chain), so fees are not overstated. */
+async function measureConcentration(p: PoolState): Promise<void> {
+  if (p.poolEff !== undefined) return;
+  if (isCpmm(p.dexId)) { p.poolEff = 1; p.poolEffNote = 'constant-product pool: every LP is full range, so the fee share is deposit ÷ (TVL + deposit)'; return; }
+  try {
+    const l = await clmmLiquidity(p.address);
+    if (!l) throw new Error('not a Whirlpool / Raydium CLMM account');
+    let dB = p.base.decimals, dQ = p.quote.decimals;
+    if (dB == null) dB = (await getMintInfo(p.base.address))?.decimals;
+    if (dQ == null) dQ = (await getMintInfo(p.quote.address))?.decimals;
+    if (dB == null || dQ == null) throw new Error('token decimals unknown');
+    const P = p.basePriceUsd / p.quotePriceUsd;
+    const asBase0 = l.priceRaw * 10 ** (dB - dQ), asQuote0 = l.priceRaw * 10 ** (dQ - dB);
+    const ok = Math.abs(asBase0 / P - 1) < 0.05 || Math.abs(1 / asQuote0 / P - 1) < 0.05;
+    if (!ok) throw new Error('on-chain price does not match CoinGecko price');
+    const c = poolConcentration(l.liquidity, p.tvlUsd, p.basePriceUsd, p.quotePriceUsd, dB, dQ);
+    if (!(c > 0) || !Number.isFinite(c)) throw new Error('bad liquidity');
+    p.poolEff = Math.max(1, c);
+    p.poolEffNote = `active liquidity read on-chain is ${p.poolEff.toFixed(1)}× a full-range pool of the same TVL, so your fee share = your liquidity ÷ (pool's active liquidity + yours)`;
+  } catch (e) {
+    p.poolEff = null;
+    p.poolEffNote = `pool concentration not measured (${(e as Error).message || 'unsupported pool type'}): fees assume the pool's liquidity were full range — an UPPER BOUND for concentrated pools`;
+  }
+}
+const effOf = (p: PoolState) => (p.poolEff ?? undefined) as number | undefined;
+
 let runSeq = 0;
 async function runBacktest() {
   const p = selected;
@@ -285,9 +327,10 @@ async function runBacktest() {
   const dep = currentDeposit();
   if (!dep) { $('kpis').innerHTML = '<div class="empty">Enter a deposit amount.</div>'; return; }
   $('btWindow').textContent = `· loading ${days}-day history…`;
+  if (!$('kpis').querySelector('.kpi')) $('kpis').innerHTML = Array(8).fill('<div class="kpi skel-kpi"><span class="skel"></span><span class="skel big"></span></div>').join('');
   $('runBtn').setAttribute('disabled', '');
   try {
-    const { bars, tf } = await loadBars(p, days);
+    const [{ bars, tf }] = await Promise.all([loadBars(p, days), measureConcentration(p)]);
     if (seq !== runSeq) return;
     if (bars.length < 2) {
       $('kpis').innerHTML = '<div class="empty">Not enough price history for this pool yet.</div>';
@@ -297,17 +340,19 @@ async function runBacktest() {
       const conc = $<HTMLInputElement>('concToggle').checked;
       const rangePct = Number($<HTMLInputElement>('rangeInput').value);
       const fee = currentFee();
-      const res = backtest({ bars, depositUsd: dep, tvlUsd: p.tvlUsd, lpFeeRate: lpFeeRate(fee), rangeMult: conc ? 1 + rangePct / 100 : undefined });
+      const res = backtest({ bars, depositUsd: dep, tvlUsd: p.tvlUsd, lpFeeRate: lpFeeRate(fee), rangeMult: conc ? 1 + rangePct / 100 : undefined, poolEfficiency: effOf(p) });
 
       const actualDays = Math.round(res.days * 10) / 10;
       const from = new Date(bars[0].t * 1000), to = new Date(bars[bars.length - 1].t * 1000 + (tf === 'day' ? 86400e3 : 3600e3));
       $('btWindow').textContent = `· ${actualDays} days, ${tf === 'day' ? 'daily' : 'hourly'} candles · ${from.toISOString().slice(0, 10)} → ${to.toISOString().slice(0, 10)}${actualDays + 0.01 < days ? ' (pool history is shorter than the period)' : ''}`;
       renderKpis(res, conc, rangePct);
+      lastBt = res;
       renderCharts(res, tf);
       renderAssumptions(fee, conc, rangePct, tf, p);
     }
     await renderRisk(p);
     updateSizing();
+    if (seq === runSeq) await runAdvanced(p);
   } catch (e) {
     if (seq !== runSeq) return;
     $('btWindow').textContent = '';
@@ -376,8 +421,9 @@ function renderCharts(r: BacktestResult, tf: 'day' | 'hour') {
 function renderAssumptions(fee: FeeInfo, conc: boolean, rangePct: number, tf: string, p: PoolState) {
   $('assumptionStrip').innerHTML = `<b>Assumptions:</b> swap fee ${(fee.swapFee * 100).toFixed(4)} % × LP share ${(fee.lpShare * 100).toFixed(1)} % = LP fee ${(lpFeeRate(fee) * 100).toFixed(4)} % <span class="badge ${fee.source}">${fee.source}</span> ·
     fee share = deposit ÷ (current TVL ${fmtUsd(p.tvlUsd)} + deposit), constant · fees accrue per ${tf === 'day' ? 'daily' : 'hourly'} candle volume, not compounded ·
-    ${conc ? `<b>concentrated APPROXIMATION</b>: range ±${rangePct} % around entry, fees × capital-efficiency while in range (upper bound), exact CLMM value` : 'full-range constant-product position (no concentrated range)'} ·
-    entry at first candle close, no rebalancing, gas &amp; rent ignored${p.dexId.startsWith('meteora') ? ' · Meteora dynamic fee not included (fees are a lower bound)' : ''}.`;
+    ${conc ? `<b>concentrated APPROXIMATION</b>: range ±${rangePct} % around entry, your liquidity = deposit × capital efficiency while in range, no fees outside, exact CLMM value` : 'full-range constant-product position (no concentrated range)'} ·
+    entry at first candle close, no rebalancing, gas &amp; rent ignored${p.dexId.startsWith('meteora') ? ' · Meteora dynamic fee not included' : ''}.
+    <br><b>Liquidity concentration:</b> ${esc(p.poolEffNote ?? '')}${p.poolEff && p.poolEff > 1.05 ? ` — a full-range position here earns ≈ ${fmtPct((p.apr7 ?? p.apr24 ?? NaN) / p.poolEff, 1)} APR, not the ${fmtPct(p.apr7 ?? p.apr24 ?? NaN, 1)} average-LP figure in the table` : ''}.`;
 }
 
 async function renderRisk(p: PoolState) {
@@ -405,6 +451,7 @@ async function renderRisk(p: PoolState) {
   const apr7 = last7.length ? feeApr(last7.reduce((s, b) => s + b.volUsd, 0), lpFeeRate(currentFee()), p.tvlUsd, last7.length) : feeApr(p.vol24hUsd, lpFeeRate(currentFee()), p.tvlUsd, 1);
   const r = assessRisk({ tvlUsd: p.tvlUsd, vol24hUsd: p.vol24hUsd, fdvBase: p.fdvUsd, createdAt: p.createdAt, dailyBars: daily.slice(-30), feeAprFraction: apr7, depositUsd: currentDeposit(), mints, gtScore, tokens: [p.base, p.quote] });
   riskSigma = r.sigma;
+  lastRisk = { overall: r.overall, flags: r.checks.filter((c) => c.light === 'red' || c.light === 'amber').map((c) => `${c.label} (${c.value})`) };
   const o = $('riskOverall');
   o.className = `light ${r.overall}`;
   o.textContent = r.overall.toUpperCase();
@@ -422,13 +469,13 @@ function updateSizing() {
   if (!p) return;
   const dep = currentDeposit();
   const fee = currentFee();
-  const apr = feeApr(p.vol7d ?? p.vol24hUsd, lpFeeRate(fee), p.tvlUsd + dep, p.vol7d != null ? 7 : 1);
+  const apr = feeApr(p.vol7d ?? p.vol24hUsd, lpFeeRate(fee), (p.poolEff ?? 1) * p.tvlUsd + dep, p.vol7d != null ? 7 : 1);
   const max1 = p.tvlUsd * 0.01 / 0.99;
   const monthlyFees = dep * apr / 12;
   const drag = Number.isFinite(riskSigma) ? volatilityDrag(riskSigma) : NaN;
   $('sizing').innerHTML = `<b>Sizing</b><br>
     Keep under 1 % of the pool: <b>≤ ${fmtUsd(max1)}</b>.<br>
-    At ${fmtUsd(dep, false)}: share ${fmtPct(poolShare(dep, p.tvlUsd), 4)}, expected fees ≈ <b>${fmtUsd(monthlyFees, false)}/month</b> (${fmtPct(apr, 1)} APR on ${p.vol7d != null ? '7d' : '24h'} volume, average-LP estimate)${Number.isFinite(drag) ? `, expected IL drag ≈ ${fmtUsd(dep * drag / 12, false)}/month (σ²/8)` : ''}.`;
+    At ${fmtUsd(dep, false)}: share ${fmtPct(poolShare(dep, p.tvlUsd), 4)}, expected fees ≈ <b>${fmtUsd(monthlyFees, false)}/month</b> (${fmtPct(apr, 1)} APR on ${p.vol7d != null ? '7d' : '24h'} volume for a full-range position${p.poolEff && p.poolEff > 1.05 ? `, pool concentration ${p.poolEff.toFixed(1)}×` : p.poolEff === null ? ', average-LP estimate' : ''})${Number.isFinite(drag) ? `, expected IL drag ≈ ${fmtUsd(dep * drag / 12, false)}/month (σ²/8)` : ''}.`;
 }
 
 // ---------------------------------------------------------------------------
@@ -451,6 +498,7 @@ function openWalletDialog() {
       try {
         const addr = await w.connect();
         walletDisconnect = w.disconnect;
+        walletSigner = w;
         ($('walletDialog') as HTMLDialogElement).close();
         await loadWallet(addr, w.name);
       } catch (e) { setStatus(`Wallet connection failed: ${(e as Error).message}`, true); }
@@ -464,6 +512,7 @@ let walletLabel = '';
 async function loadWallet(addr: string, label: string) {
   walletLabel = label;
   walletOwner = addr;
+  updateReceipt();
   $('walletBtn').textContent = `${label === 'watch' ? '👁 ' : ''}${short(addr)}`;
   await refreshBalances();
 }
@@ -569,6 +618,285 @@ function setDays(d: number) {
 }
 
 // ---------------------------------------------------------------------------
+// advanced: range optimizer, Monte-Carlo, graveyard, explain, on-chain receipt
+// ---------------------------------------------------------------------------
+let lastBt: BacktestResult | null = null;
+let lastMc: McResult | null = null;
+let lastSweep: SweepResult | null = null;
+let lastRisk: { overall: Light; flags: string[] } | null = null;
+let lastGrave: GraveSummary | null = null;
+let graveFor = '';
+let walletSigner: WalletOption | null = null;
+let lang: Lang = (localStorage.getItem('lp.lang') as Lang) || 'en';
+let cluster: Cluster = 'devnet';
+let rangeChart: Chart | null = null;
+let mcChart: Chart | null = null;
+const pairKey = (p: PoolRow) => [p.base.address, p.quote.address].sort().join(':');
+const widthLabel = (w: number) => (Number.isFinite(w) ? `±${+(w * 100).toFixed(0)}%` : 'full range');
+let advSeq = 0;
+
+async function runAdvanced(p: PoolState) {
+  const seq = ++advSeq;
+  let daily: Bar[] = [];
+  try { daily = await loadDailyBars(p); } catch { /* shown below */ }
+  if (seq !== advSeq || selected !== p) return;
+  const dep = currentDeposit();
+  const lpFee = lpFeeRate(currentFee());
+  const conc = $<HTMLInputElement>('concToggle').checked;
+  const rangePct = Number($<HTMLInputElement>('rangeInput').value);
+  // range optimizer
+  const win = Math.min(days, 30);
+  try {
+    if (isCpmm(p.dexId)) throw new Error(`${p.dexName} is a constant-product pool — liquidity is always full range there, so there is no range to optimise. Pick an Orca, Raydium CLMM or Meteora DLMM pool`);
+    lastSweep = rangeSweep({ bars: daily, depositUsd: dep, tvlUsd: p.tvlUsd, lpFeeRate: lpFee, windowBars: win, poolEfficiency: effOf(p) });
+    renderSweep(lastSweep, p);
+  } catch (e) {
+    lastSweep = null;
+    const msg = (e as Error).message;
+    $('rangeOut').innerHTML = `<div class="empty">${esc(msg)}${msg.includes('history') ? ` (${daily.length} daily candles available, need ${win + 1})` : ''}.</div>`;
+    $('rangeTable').querySelector('tbody')!.innerHTML = ''; $('rangeAssumptions').innerHTML = '';
+    rangeChart?.destroy(); rangeChart = null;
+  }
+  // Monte-Carlo
+  try {
+    if (daily.length < 8) throw new Error('Not enough daily history for a volatility estimate');
+    const hist = daily.slice(-91);
+    lastMc = monteCarlo({ history: hist, depositUsd: dep, tvlUsd: p.tvlUsd, lpFeeRate: lpFee, days, paths: 1000, seed: 42, rangeMult: conc ? 1 + rangePct / 100 : undefined, poolEfficiency: effOf(p) });
+    renderMc(lastMc, hist, conc, rangePct);
+  } catch (e) {
+    lastMc = null;
+    $('mcKpis').innerHTML = `<div class="empty">${esc((e as Error).message)}</div>`;
+    mcChart?.destroy(); mcChart = null;
+  }
+  renderExplain();
+  updateReceipt();
+}
+
+function renderSweep(s: SweepResult, p: PoolState) {
+  const full = s.rows.find((r) => !Number.isFinite(r.width))!;
+  const b = s.best, rb = s.robust;
+  const k = (label: string, v: string, sub: string, c = '') => `<div class="kpi"><div class="k">${label}</div><div class="v ${c}">${v}</div><div class="s">${sub}</div></div>`;
+  $('rangeOut').innerHTML = `<div class="kpis three">
+      ${k('Best median width', widthLabel(b.width), `median ${signed(b.medianVsHodl, (x) => fmtPct(x))} vs HODL`, cls(b.medianVsHodl))}
+      ${k('Confidence band', `${fmtPct(b.p10VsHodl, 1)} … ${fmtPct(b.p90VsHodl, 1)}`, `10–90 % of ${s.windows} windows · in range ${fmtPct(b.meanTimeInRange, 0)}`)}
+      ${k('Most robust width', widthLabel(rb.width), `worst-10 % ${signed(rb.p10VsHodl, (x) => fmtPct(x))} · full range median ${signed(full.medianVsHodl, (x) => fmtPct(x))}`)}
+    </div>`;
+  $('rangeTable').querySelector('tbody')!.innerHTML = s.rows.map((r) => `<tr class="${r === b ? 'sel' : ''}"><td>${widthLabel(r.width)}${r === b ? ' <span class="badge best">best</span>' : ''}${r === rb && r !== b ? ' <span class="badge api">robust</span>' : ''}</td><td class="num">${r.efficiency.toFixed(1)}×</td><td class="num ${cls(r.medianVsHodl)}">${signed(r.medianVsHodl, (x) => fmtPct(x))}</td><td class="num">${fmtPct(r.p10VsHodl, 1)} … ${fmtPct(r.p90VsHodl, 1)}</td><td class="num">${fmtPct(r.medianFeesPct)}</td><td class="num">${fmtPct(r.medianIlPct)}</td><td class="num">${fmtPct(r.meanTimeInRange, 0)}</td></tr>`).join('');
+  rangeChart?.destroy();
+  const labels = s.rows.map((r) => widthLabel(r.width));
+  rangeChart = new Chart($<HTMLCanvasElement>('rangeChart'), {
+    type: 'bar',
+    data: {
+      labels,
+      datasets: [
+        { type: 'bar', label: '10–90 % band vs HODL (%)', data: s.rows.map((r) => [r.p10VsHodl * 100, r.p90VsHodl * 100]) as any, backgroundColor: s.rows.map((r) => (r === b ? 'rgba(20,241,149,.45)' : 'rgba(96,165,250,.28)')), borderRadius: 4, yAxisID: 'y' },
+        { type: 'line', label: 'Median vs HODL (%)', data: s.rows.map((r) => r.medianVsHodl * 100), borderColor: '#14f195', backgroundColor: '#14f195', pointRadius: 3, borderWidth: 2, yAxisID: 'y' },
+        { type: 'line', label: 'Time in range (%)', data: s.rows.map((r) => r.meanTimeInRange * 100), borderColor: '#f5a524', borderDash: [4, 4], pointRadius: 0, borderWidth: 1.5, yAxisID: 'y2' },
+      ],
+    } as any,
+    options: {
+      responsive: true, maintainAspectRatio: false, animation: { duration: 300 },
+      plugins: { legend: { labels: { boxWidth: 12 } }, tooltip: { callbacks: { label: (c: any) => Array.isArray(c.raw) ? `${c.dataset.label}: ${c.raw[0].toFixed(2)} … ${c.raw[1].toFixed(2)}` : `${c.dataset.label}: ${Number(c.raw).toFixed(2)}` } } },
+      scales: { y: { title: { display: true, text: 'LP + fees vs HODL, %' } }, y2: { position: 'right', min: 0, max: 100, grid: { drawOnChartArea: false }, title: { display: true, text: 'in range, %' } } },
+    },
+  });
+  $('rangeAssumptions').innerHTML = `<b>Assumptions:</b> ${s.windows} rolling ${s.windowDays}-day windows from ${p.name}'s daily candles (closes only — intraday exits from the range are not seen) · range [P₀/(1+w), P₀·(1+w)] set at each window's entry, never rebalanced · exact CLMM position value · fees = candle volume × LP fee ${(lpFeeRate(currentFee()) * 100).toFixed(4)} % × e·D ÷ (c·TVL + e·D) while in range, 0 outside, where e = 1/(1−1/√(1+w)) is your capital efficiency and c = ${p.poolEff ? `${p.poolEff.toFixed(1)}, the pool's concentration measured on-chain` : '1 (not measurable for this pool — so narrow-range results are an <b>upper bound</b>)'} · active liquidity of other LPs held constant (in reality it moves with price). Treat the ranking of widths as the main output, not the exact percentages.`;
+}
+
+function renderMc(m: McResult, hist: Bar[], conc: boolean, rangePct: number) {
+  const dep = currentDeposit();
+  const k = (label: string, v: string, sub: string, c = '') => `<div class="kpi"><div class="k">${label}</div><div class="v ${c}">${v}</div><div class="s">${sub}</div></div>`;
+  $('mcKpis').innerHTML = [
+    k('Median (P50)', signed(m.p50, (x) => fmtPct(x)), `${signed(m.p50 * dep, (x) => fmtUsd(x, false))} on ${fmtUsd(dep, false)}`, cls(m.p50)),
+    k('Bad case (P5)', signed(m.p5, (x) => fmtPct(x)), `good case (P95) ${signed(m.p95, (x) => fmtPct(x))}`, cls(m.p5)),
+    k('P(losing money)', fmtPct(m.probLoss, 0), `P(LP trails HODL) ${fmtPct(m.probUnderHodl, 0)}`, m.probLoss > 0.5 ? 'neg' : ''),
+  ].join('');
+  const xs = m.paths.map((p) => p.pnlVsDepositPct * 100);
+  const h = histogram(xs, 32);
+  const mids = h.counts.map((_, i) => (h.edges[i] + h.edges[i + 1]) / 2);
+  mcChart?.destroy();
+  mcChart = new Chart($<HTMLCanvasElement>('mcChart'), {
+    type: 'bar',
+    data: { labels: mids.map((x) => x.toFixed(1)), datasets: [{ label: `${m.paths.length} paths: ${days}-day result vs deposit (%)`, data: h.counts, backgroundColor: mids.map((x) => (x < 0 ? 'rgba(239,68,68,.7)' : 'rgba(34,197,94,.7)')), borderRadius: 2, barPercentage: 1, categoryPercentage: 1 }] },
+    options: {
+      responsive: true, maintainAspectRatio: false, animation: { duration: 300 },
+      plugins: { legend: { labels: { boxWidth: 12 } }, tooltip: { callbacks: { title: (c: any) => `${c[0].label} %`, label: (c: any) => `${c.raw} paths` } } },
+      scales: { x: { title: { display: true, text: 'P&L vs deposit after fees, %' }, ticks: { maxTicksLimit: 9 } }, y: { title: { display: true, text: 'paths' } } },
+    },
+  });
+  const from = new Date(hist[0].t * 1000).toISOString().slice(0, 10), to = new Date(hist[hist.length - 1].t * 1000 + 86400e3).toISOString().slice(0, 10);
+  $('mcAssumptions').innerHTML = `<b>Assumptions:</b> ${days}-day horizon from the last close · σ<sub>base</sub> ${(m.sigmaBDaily * 100).toFixed(2)} %/day, σ<sub>quote</sub> ${(m.sigmaQDaily * 100).toFixed(2)} %/day, ρ ${m.rho.toFixed(2)} (pair σ ≈ ${fmtPct(m.sigmaPairAnnual, 0)}/yr) from ${hist.length} daily candles ${from} → ${to} · zero expected USD return per token (no trend assumed) · daily volume resampled from the same days (mean ${fmtUsd(m.meanDailyVolumeUsd)}) · TVL and other LPs' liquidity held constant · ${conc ? `concentrated ±${rangePct} % approximation` : 'full range'} · fee share uses pool concentration ${selected?.poolEff ? `${selected.poolEff.toFixed(1)}× (on-chain)` : selected?.poolEff === null ? 'unknown (fees are an upper bound)' : '1×'} · seed 42, so the result is reproducible. Fat tails, depegs and regime changes are not modelled; this is a risk picture, not a forecast. Mean fees per path ${fmtUsd(m.meanFeesUsd, false)}.`;
+}
+
+// ---- graveyard ----
+async function scanGraveyard() {
+  const p = selected;
+  if (!p) return;
+  const key = pairKey(p);
+  const btn = $<HTMLButtonElement>('graveBtn');
+  btn.disabled = true;
+  const out = $('graveOut');
+  out.innerHTML = '<div class="muted small">Scanning CoinGecko\'s pool index for this pair (3 pages)…</div><div class="skel-block"></div>';
+  try {
+    const syms = [p.base.symbol.toUpperCase(), p.quote.symbol.toUpperCase()];
+    const q = `${p.base.symbol} ${p.quote.symbol}`;
+    const rows: PoolRow[] = [];
+    const seen = new Set<string>();
+    for (let page = 1; page <= 3; page++) {
+      let got: PoolRow[] = [];
+      try { got = normalisePools(await client.searchPools(q, page)); } catch (e) { if (page === 1) throw e; break; }
+      for (const r of got) {
+        const s2 = [r.base.symbol.toUpperCase(), r.quote.symbol.toUpperCase()];
+        if (!syms.every((x) => s2.includes(x)) || seen.has(r.address)) continue;
+        seen.add(r.address); rows.push(r);
+      }
+      if (got.length < 20) break;
+      if (selected !== p) return;
+    }
+    const classified = rows.map((r) => ({ r, fate: classifySnapshot({ tvlUsd: r.tvlUsd, vol24hUsd: r.vol24hUsd, impostor: impersonations([r.base, r.quote]).length > 0 }) as Fate, note: '' }));
+    // check volume history of the pools that look alive but are not in the top list (collapse vs their own best week)
+    const topSet = new Set(pools.map((x) => x.address));
+    const candidates = classified.filter((c) => c.fate === 'alive' && !topSet.has(c.r.address)).sort((a, b) => a.r.vol24hUsd / a.r.tvlUsd - b.r.vol24hUsd / b.r.tvlUsd).slice(0, 4);
+    const deadOnes = classified.filter((c) => c.fate === 'drained' || c.fate === 'ghost').sort((a, b) => b.r.tvlUsd - a.r.tvlUsd).slice(0, 4);
+    const tombs: { c: typeof classified[number]; t: ReturnType<typeof lpSince>; col: ReturnType<typeof volumeCollapse>; bars: number }[] = [];
+    let i = 0;
+    for (const c of [...deadOnes, ...candidates]) {
+      if (selected !== p) return;
+      out.querySelector('.muted')!.textContent = `Reading price & volume history of ${++i} / ${deadOnes.length + candidates.length} suspect pools…`;
+      try {
+        const bars = await loadDailyBars({ ...c.r } as PoolState);
+        if (bars.length < 2) continue;
+        const col = volumeCollapse(bars.map((b) => b.volUsd));
+        if (c.fate === 'alive' && col.collapsed) c.fate = 'collapsed';
+        if (c.fate === 'alive') continue;
+        tombs.push({ c, t: lpSince(bars, col.peakStart), col, bars: bars.length });
+      } catch (e) { if (e instanceof ApiError && e.status === 429) break; }
+    }
+    if (selected !== p) return;
+    const sum = summarise(classified.map((c) => ({ fate: c.fate, tvlUsd: c.r.tvlUsd })));
+    lastGrave = sum; graveFor = key;
+    const by = sum.byFate;
+    out.innerHTML = `<div class="grave-head">
+        <div class="tomb-big">🪦 <b>${sum.dead}</b> of <b>${sum.scanned}</b> ${esc(p.base.symbol)}/${esc(p.quote.symbol)} pools are dead, unused or fake</div>
+        <div class="muted small">${by.drained} drained · ${by.ghost} ghost · ${by.collapsed} collapsed (of ${candidates.length} checked) · ${by.impostor} impostor · dead pools still hold ${fmtUsd(sum.deadTvlUsd)} of TVL that earns ~nothing. The pool list above ranks only survivors.</div>
+      </div>
+      ${tombs.length ? `<div class="table-wrap"><table class="grave-table"><thead><tr><th>Pool</th><th>Fate</th><th class="num">TVL now</th><th class="num">Vol 24h</th><th class="num">Best week vol</th><th class="num">Last 7d vol</th><th class="num">$1,000 LP since best week</th><th class="num">vs HODL (IL)</th><th class="num">${esc(p.base.symbol)} price</th></tr></thead><tbody>
+      ${tombs.map(({ c, t, col }) => `<tr><td><span class="dex"><span class="dot" style="background:${dexColor(c.r.dexId)}"></span>${esc(c.r.dexName)}</span> <a href="https://www.geckoterminal.com/solana/pools/${c.r.address}?utm_source=solana-lp-planner&utm_medium=referral" target="_blank" rel="noopener" class="mono small">${short(c.r.address)}</a><div class="muted small">since ${new Date(t.entryT * 1000).toISOString().slice(0, 10)}</div></td>
+        <td><span class="fate ${c.fate}">${c.fate}</span></td><td class="num">${fmtUsd(c.r.tvlUsd)}</td><td class="num">${fmtUsd(c.r.vol24hUsd)}</td><td class="num">${fmtUsd(col.peak7)}</td><td class="num">${fmtUsd(col.last7)} <span class="muted small">(${fmtPct(col.ratio - 1, 0)})</span></td>
+        <td class="num ${cls(t.lpValueRatio - 1)}">${fmtUsd(1000 * t.lpValueRatio, false)}</td><td class="num ${cls(t.ilPct)}">${fmtPct(t.ilPct)}</td><td class="num ${cls(t.basePriceChange)}">${signed(t.basePriceChange, (x) => fmtPct(x, 1))}</td></tr>`).join('')}
+      </tbody></table></div>` : '<div class="muted small">No price history was available for the flagged pools.</div>'}
+      ${classified.filter((c) => c.fate !== 'alive').length ? `<details class="assumptions"><summary>All ${sum.dead} flagged pools</summary><table><tbody>${classified.filter((c) => c.fate !== 'alive').map((c) => `<tr><td><span class="fate ${c.fate}">${c.fate}</span></td><td>${esc(c.r.name)} · ${esc(c.r.dexName)}</td><td class="mono small">${short(c.r.address)}</td><td class="num">TVL ${fmtUsd(c.r.tvlUsd)}</td><td class="num">vol 24h ${fmtUsd(c.r.vol24hUsd)}</td></tr>`).join('')}</tbody></table></details>` : ''}`;
+    renderExplain();
+  } catch (e) {
+    out.innerHTML = `<div class="empty">${esc((e as Error).message)}</div>`;
+  } finally { btn.disabled = false; }
+}
+$('graveRules').innerHTML = `Rules: ${Object.entries(FATE_TEXT).filter(([k]) => k !== 'alive').map(([, v]) => esc(v)).join(' · ')}. Collapse is checked for up to 4 low-turnover pools outside the top list (each needs one history request). "$1,000 LP since best week" = exact full-range value at today's prices, fees excluded (fees earned in a dead pool stop, which is the point). Thresholds: $${GRAVE.drainedTvlUsd}, ${GRAVE.ghostTurnover * 100} %, ${GRAVE.collapseRatio * 100} %.`;
+
+// ---- explain ----
+function renderExplain() {
+  const p = selected;
+  if (!p) return;
+  const apr7 = p.apr7 ?? p.apr24;
+  const e = explainPlan({
+    pair: `${p.base.symbol} / ${p.quote.symbol}`, dex: p.dexName, depositUsd: currentDeposit(), days,
+    feeApr7: apr7,
+    poolEff: p.poolEff,
+    bt: lastBt ? { feesUsd: lastBt.feesUsd, ilUsd: lastBt.ilUsd, pnlVsHodlUsd: lastBt.pnlVsHodlUsd, pnlVsDepositUsd: lastBt.pnlVsDepositUsd, maxDrawdown: lastBt.maxDrawdown, days: lastBt.days } : undefined,
+    risk: lastRisk ?? undefined,
+    mc: lastMc ? { p5: lastMc.p5, p50: lastMc.p50, p95: lastMc.p95, probLoss: lastMc.probLoss, probUnderHodl: lastMc.probUnderHodl, days: lastMc.days } : undefined,
+    sweep: lastSweep ? { bestWidth: lastSweep.best.width, bestMedianVsHodl: lastSweep.best.medianVsHodl, p10: lastSweep.best.p10VsHodl, p90: lastSweep.best.p90VsHodl, timeInRange: lastSweep.best.meanTimeInRange, fullMedianVsHodl: lastSweep.rows[lastSweep.rows.length - 1].medianVsHodl, upperBound: !p.poolEff } : undefined,
+    grave: lastGrave && graveFor === pairKey(p) ? { scanned: lastGrave.scanned, dead: lastGrave.dead } : undefined,
+  }, lang);
+  const el = $('explainOut');
+  el.setAttribute('dir', lang === 'fa' ? 'rtl' : 'ltr');
+  el.setAttribute('lang', lang);
+  el.innerHTML = `<div class="verdict ${e.verdict}">${esc(e.headline)}</div><ul>${e.lines.map((l) => `<li>${esc(l)}</li>`).join('')}</ul>`;
+}
+function setLang(l: Lang) {
+  lang = l; localStorage.setItem('lp.lang', l);
+  document.querySelectorAll<HTMLButtonElement>('#langSeg button').forEach((b) => { const on = b.dataset.lang === l; b.classList.toggle('on', on); b.setAttribute('aria-pressed', String(on)); });
+  renderExplain();
+}
+
+// ---- on-chain receipt ----
+function currentMemo(): string {
+  const p = selected!;
+  return planMemo({
+    pool: p.address, pair: `${p.base.symbol}/${p.quote.symbol}`, dex: p.dexName, depositUsd: currentDeposit(), days,
+    feeApr7: p.apr7 ?? undefined, ilPct: lastBt?.ilPct, netVsHodlPct: lastBt?.pnlVsHodlPct, mcP50: lastMc?.p50, mcProbLoss: lastMc?.probLoss,
+    rangePct: $<HTMLInputElement>('concToggle').checked ? Number($<HTMLInputElement>('rangeInput').value) : null,
+  }, isoUtc());
+}
+function updateReceipt() {
+  if (!selected) return;
+  $('memoPreview').textContent = currentMemo().split('|').join(' | ');
+  const sim = $<HTMLButtonElement>('simBtn'), sign = $<HTMLButtonElement>('signBtn');
+  sim.disabled = !walletOwner;
+  sim.title = walletOwner ? `Simulate with ${short(walletOwner)} as fee payer (nothing is sent)` : 'Connect or watch a wallet first';
+  sign.disabled = !walletSigner?.sign;
+  sign.title = walletSigner?.sign ? `Your wallet (${walletSigner.name}) will ask you to approve` : 'Connect a wallet extension (Phantom, Solflare, Backpack…) to sign';
+}
+function setCluster(c: Cluster) {
+  cluster = c;
+  document.querySelectorAll<HTMLButtonElement>('#clusterSeg button').forEach((b) => { const on = b.dataset.cluster === c; b.classList.toggle('on', on); b.setAttribute('aria-pressed', String(on)); });
+}
+async function buildTx(payer: string) {
+  const { value } = await rpc<any>('getLatestBlockhash', [{ commitment: 'confirmed' }], CLUSTER_RPC[cluster]);
+  const memo = currentMemo();
+  const msg = buildMemoMessage(payer, value.blockhash, memo);
+  return { msg, tx: unsignedTransaction(msg), memo };
+}
+const b64 = (u: Uint8Array) => { let s = ''; u.forEach((b) => (s += String.fromCharCode(b))); return btoa(s); };
+async function simulateReceipt() {
+  if (!walletOwner || !selected) return;
+  const out = $('receiptOut');
+  out.innerHTML = `<div class="muted small">Asking a ${cluster} RPC node to simulate the transaction…</div>`;
+  try {
+    const { msg, tx } = await buildTx(walletOwner);
+    const [sim, fee] = await Promise.all([
+      rpc<any>('simulateTransaction', [b64(tx), { encoding: 'base64', sigVerify: false, replaceRecentBlockhash: true, commitment: 'confirmed' }], CLUSTER_RPC[cluster]),
+      rpc<any>('getFeeForMessage', [b64(msg), { commitment: 'confirmed' }], CLUSTER_RPC[cluster]).catch(() => null),
+    ]);
+    const err = sim?.value?.err;
+    const logs: string[] = sim?.value?.logs ?? [];
+    out.innerHTML = `<div class="${err ? 'neg' : 'pos'}"><b>${err ? 'Simulation failed' : 'Simulation succeeded'}</b> on ${cluster} · ${tx.length} bytes · fee ${fee?.value != null ? `${fee.value} lamports (${fee.value / 1e9} SOL)` : '5,000 lamports'} · ${sim?.value?.unitsConsumed ?? '?'} compute units</div>
+      ${err ? `<div class="small">${esc(JSON.stringify(err))}${JSON.stringify(err).includes('AccountNotFound') ? ` — this address has no SOL on ${cluster}${cluster === 'devnet' ? ' (get free test SOL at faucet.solana.com)' : ''}.` : ''}</div>` : ''}
+      <pre class="logs">${esc(logs.join('\n'))}</pre><div class="muted small">Program ${short(MEMO_PROGRAM)} (SPL Memo v2) · simulated with signature checks off, nothing was sent.</div>`;
+  } catch (e) { out.innerHTML = `<div class="neg small">${esc((e as Error).message)}</div>`; }
+}
+async function signReceipt() {
+  if (!walletOwner || !walletSigner?.sign || !selected) return;
+  const out = $('receiptOut');
+  out.innerHTML = `<div class="muted small">Building the transaction and opening ${esc(walletSigner.name)} — check the network in your wallet matches ${cluster}…</div>`;
+  try {
+    const { msg, tx } = await buildTx(walletOwner);
+    const r = await walletSigner.sign(tx, msg, cluster);
+    let sig = r.signature;
+    if (!sig && r.signed) sig = await rpc<string>('sendTransaction', [b64(r.signed), { encoding: 'base64', preflightCommitment: 'confirmed' }], CLUSTER_RPC[cluster]);
+    if (!sig) throw new Error('wallet returned no signature');
+    out.innerHTML = `<div class="pos"><b>Sent.</b> Waiting for confirmation…</div><a href="${explorerTx(sig, cluster)}" target="_blank" rel="noopener" class="mono small">${sig}</a>`;
+    for (let i = 0; i < 30; i++) {
+      await new Promise((res) => setTimeout(res, 1500));
+      const st = await rpc<any>('getSignatureStatuses', [[sig]], CLUSTER_RPC[cluster]).catch(() => null);
+      const s0 = st?.value?.[0];
+      if (s0?.err) { out.innerHTML = `<div class="neg"><b>Failed on-chain:</b> ${esc(JSON.stringify(s0.err))}</div>`; return; }
+      if (s0?.confirmationStatus === 'confirmed' || s0?.confirmationStatus === 'finalized') {
+        out.innerHTML = `<div class="pos"><b>Recorded on ${cluster} ✓</b> (${s0.confirmationStatus})</div><a class="btn small" href="${explorerTx(sig, cluster)}" target="_blank" rel="noopener">View receipt on Solana Explorer ↗</a><div class="mono small">${sig}</div>`;
+        return;
+      }
+    }
+    out.insertAdjacentHTML('beforeend', '<div class="muted small">Not confirmed yet — check the explorer link.</div>');
+  } catch (e) { out.innerHTML = `<div class="neg small">${esc((e as Error).message || 'Signing was cancelled')}</div>`; }
+}
+$('graveBtn').addEventListener('click', () => scanGraveyard());
+$('langSeg').addEventListener('click', (e) => { const b = (e.target as HTMLElement).closest<HTMLButtonElement>('button'); if (b) setLang(b.dataset.lang as Lang); });
+$('clusterSeg').addEventListener('click', (e) => { const b = (e.target as HTMLElement).closest<HTMLButtonElement>('button'); if (b) { setCluster(b.dataset.cluster as Cluster); $('receiptOut').innerHTML = ''; } });
+$('simBtn').addEventListener('click', () => simulateReceipt());
+$('signBtn').addEventListener('click', () => signReceipt());
+setLang(lang);
+
+// ---------------------------------------------------------------------------
 // wiring
 // ---------------------------------------------------------------------------
 $('searchForm').addEventListener('submit', (e) => { e.preventDefault(); search($<HTMLInputElement>('q').value); });
@@ -582,6 +910,11 @@ $('onlyMajor').addEventListener('change', () => { const q = $<HTMLInputElement>(
 $('poolsTable').addEventListener('click', (e) => {
   const tr = (e.target as HTMLElement).closest<HTMLTableRowElement>('tr[data-addr]');
   if (tr) selectPool(tr.dataset.addr!);
+});
+$('poolsTable').addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter' && e.key !== ' ') return;
+  const tr = (e.target as HTMLElement).closest<HTMLTableRowElement>('tr[data-addr]');
+  if (tr) { e.preventDefault(); selectPool(tr.dataset.addr!); }
 });
 $('period').addEventListener('click', (e) => {
   const b = (e.target as HTMLElement).closest<HTMLButtonElement>('button');
@@ -618,7 +951,7 @@ $('useWallet').addEventListener('click', () => {
 });
 $('walletBtn').addEventListener('click', async () => {
   if (walletOwner) {
-    if (confirm('Disconnect wallet?')) { await walletDisconnect?.().catch(() => {}); wallet = null; walletOwner = null; $('walletBtn').textContent = 'Connect wallet'; $('walletPanel').textContent = 'Wallet disconnected.'; renderWallet(); }
+    if (confirm('Disconnect wallet?')) { await walletDisconnect?.().catch(() => {}); wallet = null; walletOwner = null; walletSigner = null; updateReceipt(); $('walletBtn').textContent = 'Connect wallet'; $('walletPanel').textContent = 'Wallet disconnected.'; renderWallet(); }
     return;
   }
   openWalletDialog();
@@ -628,6 +961,7 @@ $('watchBtn').addEventListener('click', async () => {
   if (!isSolanaAddress(a)) { $<HTMLInputElement>('watchAddr').setCustomValidity('Not a valid Solana address'); $<HTMLInputElement>('watchAddr').reportValidity(); return; }
   ($('walletDialog') as HTMLDialogElement).close();
   walletDisconnect = undefined;
+  walletSigner = null;
   await loadWallet(a, 'watch');
 });
 $('watchAddr').addEventListener('input', () => $<HTMLInputElement>('watchAddr').setCustomValidity(''));
@@ -658,6 +992,7 @@ $('saveSettings').addEventListener('click', () => {
   if (rpcUrl) localStorage.setItem('lp.rpc', rpcUrl); else localStorage.removeItem('lp.rpc');
   client = new CoinGeckoClient({ kind: settings.kind, key: settings.key });
   client.onStatus = (m) => { if (m) setStatus(m); };
+  client.onStale = onStale;
   setStatus(`Using ${settings.kind === 'none' ? 'keyless GeckoTerminal endpoint' : `CoinGecko ${settings.kind} API`}.`);
 });
 $('clearCache').addEventListener('click', () => {
@@ -671,3 +1006,8 @@ $('assumptionTable').querySelector('tbody')!.innerHTML = DEX_ASSUMPTIONS.map((a)
 
 window.addEventListener('hashchange', () => { if (location.hash.length > 1 && !selected) loadFromHash(); });
 if (location.hash.length > 1) loadFromHash();
+else {
+  // prefetch the most common search while the user reads the page (one request, cached in localStorage)
+  const idle = (window as any).requestIdleCallback ?? ((f: () => void) => setTimeout(f, 1500));
+  idle(() => { if (!pools.length) client.searchPools('SOL USDC').catch(() => {}); });
+}

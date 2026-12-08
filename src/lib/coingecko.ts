@@ -41,6 +41,10 @@ export class CoinGeckoClient {
   private last = 0;
   private mem = new Map<string, { at: number; data: unknown }>();
   onStatus: Listener = () => {};
+  /** called when a request could not be refreshed and an older cached copy (fetched at `at`) was served */
+  onStale: (at: number) => void = () => {};
+  /** number of network requests actually sent (for the status bar) */
+  sent = 0;
 
   constructor(public cfg: ApiConfig = { kind: 'none' }, private minGapMs = 2100,
               private storage: Storage | null = typeof localStorage !== 'undefined' ? localStorage : null) {
@@ -88,11 +92,16 @@ export class CoinGeckoClient {
         const wait = this.last + this.minGapMs - Date.now();
         if (wait > 0) await sleep(wait);
         this.last = Date.now();
+        this.sent++;
         let res: Response;
         try {
           res = await fetch(base + path, { headers: { accept: 'application/json', ...headers } });
         } catch (e) {
-          if (attempt === 5) throw new ApiError('Network error reaching CoinGecko API', 0);
+          if (attempt === 5) {
+            const stale = this.cacheGet(key, Infinity) as T | undefined;
+            if (stale !== undefined) { this.onStale(this.mem.get(key)?.at ?? Date.now()); return stale; }
+            throw new ApiError('Network error reaching CoinGecko API', 0);
+          }
           await sleep(delay); delay *= 1.8; continue;
         }
         if (res.status === 429 || res.status >= 500) {
@@ -109,6 +118,13 @@ export class CoinGeckoClient {
         this.cacheSet(key, data);
         return data as T;
       }
+      const stale = this.cacheGet(key, Infinity) as T | undefined;
+      if (stale !== undefined) {
+        const at = this.mem.get(key)?.at;
+        this.onStale(at ?? Date.now());
+        this.onStatus(null);
+        return stale;
+      }
       this.onStatus(null);
       throw new ApiError('CoinGecko API is rate-limiting this connection. Please wait a minute and try again (cached results stay available).', 429);
     };
@@ -117,9 +133,11 @@ export class CoinGeckoClient {
     return p as Promise<T>;
   }
 
-  searchPools(query: string) {
-    return this.get(`/search/pools?query=${encodeURIComponent(query)}&network=solana&include=base_token,quote_token,dex&page=1`);
+  searchPools(query: string, page = 1) {
+    return this.get(`/search/pools?query=${encodeURIComponent(query)}&network=solana&include=base_token,quote_token,dex&page=${page}`);
   }
+  /** true when the response for this path is already cached (no request needed) */
+  has(path: string, ttlMs = 5 * 60_000) { return this.cacheGet(`${this.cfg.kind}:${path}`, ttlMs) !== undefined; }
   tokenPools(token: string) {
     return this.get(`/networks/solana/tokens/${token}/pools?include=base_token,quote_token,dex&page=1`);
   }
@@ -140,7 +158,7 @@ export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 // Normalisation of JSON:API responses
 // ---------------------------------------------------------------------------
 
-export interface TokenRef { address: string; symbol: string; name: string; }
+export interface TokenRef { address: string; symbol: string; name: string; decimals?: number }
 
 export interface PoolRow {
   address: string;
@@ -189,7 +207,8 @@ export function normalisePools(resp: any): PoolRow[] {
     const tok = (r: any): TokenRef => {
       const id = r?.data?.id ?? '';
       const t = inc.get(`token:${id}`);
-      return { address: t?.attributes?.address ?? strip(id), symbol: t?.attributes?.symbol ?? '', name: t?.attributes?.name ?? '' };
+      const dec = Number(t?.attributes?.decimals);
+      return { address: t?.attributes?.address ?? strip(id), symbol: t?.attributes?.symbol ?? '', name: t?.attributes?.name ?? '', decimals: Number.isInteger(dec) ? dec : undefined };
     };
     const base = tok(rel.base_token), quote = tok(rel.quote_token);
     const [bs, qs] = String(a.name ?? '').split(' / ');

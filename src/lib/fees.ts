@@ -162,3 +162,18 @@ export function decodeDlmm(b: Uint8Array): FeeInfo {
 export function raydiumV4Fee(): FeeInfo {
   return { swapFee: 0.0025, lpShare: 0.88, source: 'on-chain', note: 'Raydium AMM v4 program detected on-chain: fixed 0.25 % fee, 0.22 % to LPs.' };
 }
+
+/** Active (in-range) liquidity and sqrt price of a concentrated pool, read from the pool account.
+ *  Orca Whirlpool: liquidity u128 @49, sqrt_price u128 (Q64.64) @65.
+ *  Raydium CLMM PoolState: liquidity u128 @237, sqrt_price_x64 u128 @253 (after mint decimals @233/234, tick_spacing @235).
+ *  Returns the raw price token1/token0 implied by the sqrt price (raw units) for a sanity check. */
+export function decodeClmmLiquidity(owner: string, data: Uint8Array): { liquidity: number; priceRaw: number } | null {
+  const u128 = (o: number) => { let v = 0n; for (let i = 15; i >= 0; i--) v = (v << 8n) | BigInt(data[o + i]); return v; };
+  let lo: number, so: number;
+  if (owner === PROGRAMS.ORCA_WHIRLPOOL) { lo = 49; so = 65; }
+  else if (owner === PROGRAMS.RAYDIUM_CLMM) { lo = 237; so = 253; }
+  else return null;
+  if (data.length < so + 16) return null;
+  const L = Number(u128(lo)), sp = Number(u128(so)) / 2 ** 64;
+  return { liquidity: L, priceRaw: sp * sp };
+}

@@ -7,7 +7,7 @@ import { ed25519 } from '@noble/curves/ed25519.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import {
   PROGRAMS, FeeInfo, decodeWhirlpool, clmmConfigKey, decodeRaydiumClmmConfig,
-  cpmmConfigKey, decodeRaydiumCpmmConfig, decodeDlmm, raydiumV4Fee,
+  cpmmConfigKey, decodeRaydiumCpmmConfig, decodeDlmm, raydiumV4Fee, decodeClmmLiquidity,
 } from './fees';
 
 /** Browser-friendly public mainnet RPC (api.mainnet-beta.solana.com answers 403 to browser origins).
@@ -210,4 +210,12 @@ export function holdingOf(b: WalletBalances, mint: string): number {
   const t = b.tokens.get(mint) ?? 0;
   if (mint === WSOL_MINT) return t + Math.max(0, b.sol - 0.05);
   return t;
+}
+
+/** Active liquidity + implied raw price of an Orca Whirlpool / Raydium CLMM pool (null for other programs). */
+export async function clmmLiquidity(pool: string): Promise<{ liquidity: number; priceRaw: number; owner: string } | null> {
+  const a = await getAccount(pool, 270);
+  if (!a) return null;
+  const d = decodeClmmLiquidity(a.owner, a.data);
+  return d ? { ...d, owner: a.owner } : null;
 }
