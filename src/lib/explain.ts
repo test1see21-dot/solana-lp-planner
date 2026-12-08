@@ -88,8 +88,8 @@ export function explainPlan(i: ExplainInput, lang: Lang = 'en'): { verdict: Verd
   if (i.risk?.flags.length) lines.push(fa ? `هشدارهای ریسک: ${i.risk.flags.join('؛ ')}.` : `Risk flags: ${i.risk.flags.join('; ')}.`);
 
   if (i.grave && i.grave.scanned > 0) lines.push(fa
-    ? `از ${n(i.grave.scanned, lang)} استخر این جفت که بررسی شد، ${n(i.grave.dead, lang)} استخر مرده یا بی‌استفاده‌اند؛ فهرست اصلی فقط بازماندگان را نشان می‌دهد.`
-    : `Of ${i.grave.scanned} pools scanned for this pair, ${i.grave.dead} are dead or unused — the main list only shows survivors.`);
+    ? `از ${n(i.grave.scanned, lang)} استخر این جفت که بررسی شد، ${n(i.grave.dead, lang)} استخر مرده، بی‌استفاده یا جعلی‌اند؛ فهرست اصلی فقط بازماندگان را نشان می‌دهد.`
+    : `Of ${i.grave.scanned} pools scanned for this pair, ${i.grave.dead} are dead, unused or fake — the main list only shows survivors.`);
 
   lines.push(fa ? 'این توصیه مالی نیست؛ عملکرد گذشته آینده را پیش‌بینی نمی‌کند.' : 'Not financial advice; past results do not predict future returns.');
   return { verdict: v, headline, lines };
