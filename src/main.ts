@@ -52,6 +52,7 @@ interface PoolState extends PoolRow {
   apr7?: number;
   rowLight?: Light;
   rowWhy?: string;
+  feePending?: boolean;        // on-chain fee lookup still running
 }
 
 const settings = {
@@ -124,7 +125,7 @@ async function loadPoolsFromRows(rows: PoolRow[], seq: number, title: string) {
   if (onlyMajor) list = list.filter((r) => isSupportedDex(r.dexId));
   list.sort((a, b) => b.tvlUsd - a.tvlUsd);
   list = list.slice(0, 10);
-  pools = list.map((r) => ({ ...r, fee: assumedFee(r.dexId, r.apiFeePct) }));
+  pools = list.map((r) => ({ ...r, fee: assumedFee(r.dexId, r.apiFeePct), feePending: true }));
   for (const p of pools) p.apr24 = feeApr(p.vol24hUsd, lpFeeRate(p.fee), p.tvlUsd, 1);
   $('poolsTitle').textContent = `· ${title}`;
   $('poolsNote').textContent = pools.length
@@ -142,13 +143,18 @@ async function loadPoolsFromRows(rows: PoolRow[], seq: number, title: string) {
       if (seq !== searchSeq) return;
       fees.forEach((f, i) => {
         const p = pools[i];
+        if (p) p.feePending = false;
         if (!f || !p) return;
         p.fee = f; p.apr24 = feeApr(p.vol24hUsd, lpFeeRate(f), p.tvlUsd, 1);
         if (p.vol7d != null) p.apr7 = feeApr(p.vol7d, lpFeeRate(f), p.tvlUsd, Math.min(7, p.daily?.length ?? 7));
         if (selected?.address === p.address) { syncFeeInputs(); updateSizing(); }
       });
       renderPools();
-    }).catch(() => { /* RPC unavailable: keep assumed fees */ }),
+    }).catch(() => { /* RPC unavailable: keep assumed fees */ }).finally(() => {
+      if (seq !== searchSeq) return;
+      pools.forEach((p) => { p.feePending = false; });
+      renderPools();
+    }),
     (async () => {
       for (const p of pools) {
         if (seq !== searchSeq) return;
@@ -201,12 +207,12 @@ function renderPools() {
     return `<tr data-addr="${p.address}" class="${selected?.address === p.address ? 'sel' : ''}">
       <td><span class="dex"><span class="dot" style="background:${dexColor(p.dexId)}"></span>${esc(p.dexName)}</span></td>
       <td><b>${esc(p.name)}</b> ${p.address === bestAddr ? '<span class="badge best" title="Highest 7d fee APR among the lowest-risk pools (no red flags)">top pick</span>' : ''}<div class="muted small mono">${short(p.address)}</div></td>
-      <td>${(p.fee.swapFee * 100).toFixed(p.fee.swapFee < 0.001 ? 3 : 2)}%<span class="badge ${p.fee.source}" title="${esc(p.fee.note)}">${p.fee.source}</span></td>
+      <td>${p.feePending ? '<span class="pending">reading on-chain…</span>' : `${(p.fee.swapFee * 100).toFixed(p.fee.swapFee < 0.001 ? 3 : 2)}%<span class="badge ${p.fee.source}" title="${esc(p.fee.note)}">${p.fee.source}</span>`}</td>
       <td class="num">${fmtUsd(p.tvlUsd)}</td>
       <td class="num">${fmtUsd(p.vol24hUsd)}</td>
       <td class="num">${p.vol7d != null ? fmtUsd(p.vol7d) : pend}</td>
-      <td class="num">${fmtPct(p.apr24 ?? NaN, 1)}</td>
-      <td class="num">${p.apr7 != null ? fmtPct(p.apr7, 1) : pend}</td>
+      <td class="num">${p.feePending ? pend : fmtPct(p.apr24 ?? NaN, 1)}</td>
+      <td class="num">${p.apr7 != null && !p.feePending ? fmtPct(p.apr7, 1) : pend}</td>
       <td class="num">${age != null ? `${age} d` : '—'}</td>
       <td>${p.rowLight ? `<span class="light ${p.rowLight}" title="${esc(p.rowWhy ?? '')}">${p.rowLight}</span>` : pend}</td>
     </tr>`;
