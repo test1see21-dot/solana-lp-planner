@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Solana LP Planner — compare pools, backtest fees vs IL</title>
+  <meta name="description" content="Pick the right Raydium / Orca / Meteora pool and size your liquidity position: fee APR, impermanent-loss backtests and a visible risk panel. Data provided by CoinGecko." />
+  <meta name="theme-color" content="#0b0f17" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b0f17'/%3E%3Cpath d='M7 21c4-9 7 2 11-6s5-3 7-5' stroke='%2314f195' stroke-width='3' fill='none' stroke-linecap='round'/%3E%3C/svg%3E" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg viewBox="0 0 32 32" width="30" height="30" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#121a29"/><path d="M7 21c4-9 7 2 11-6s5-3 7-5" stroke="url(#g)" stroke-width="3" fill="none" stroke-linecap="round"/><defs><linearGradient id="g" x1="0" x2="1"><stop offset="0" stop-color="#9945ff"/><stop offset="1" stop-color="#14f195"/></linearGradient></defs></svg>
+      <div>
+        <div class="brand-name">Solana LP Planner</div>
+        <div class="brand-sub">Which pool, how big — with the risk visible</div>
+      </div>
+    </div>
+    <div class="top-actions">
+      <button id="settingsBtn" class="btn ghost" title="API &amp; RPC settings" aria-label="Settings">⚙</button>
+      <button id="walletBtn" class="btn primary">Connect wallet</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="card search-card">
+      <form id="searchForm" class="search-row" autocomplete="off">
+        <input id="q" type="text" placeholder="Search a pair (e.g. SOL USDC) or paste a token / pool mint address" aria-label="Token or pair" />
+        <button class="btn primary" type="submit">Find pools</button>
+      </form>
+      <div class="chips" id="chips">
+        <span class="muted">Try:</span>
+        <button class="chip" data-q="SOL USDC">SOL / USDC</button>
+        <button class="chip" data-q="JUP SOL">JUP / SOL</button>
+        <button class="chip" data-q="BONK SOL">BONK / SOL</button>
+        <button class="chip" data-q="JitoSOL SOL">JitoSOL / SOL</button>
+        <label class="toggle"><input type="checkbox" id="onlyMajor" checked /> Raydium · Orca · Meteora only</label>
+      </div>
+      <div id="status" class="status" role="status" aria-live="polite"></div>
+    </section>
+
+    <section id="poolsSection" class="card hidden">
+      <div class="card-head">
+        <h2>Pools <span id="poolsTitle" class="muted"></span></h2>
+        <div class="muted small" id="poolsNote"></div>
+      </div>
+      <div class="table-wrap">
+        <table id="poolsTable">
+          <thead>
+            <tr>
+              <th>DEX</th><th>Pool</th><th title="Swap fee charged to traders; source shown">Fee</th>
+              <th class="num">TVL</th><th class="num">Vol 24h</th><th class="num">Vol 7d</th>
+              <th class="num" title="24h volume × LP fee / TVL × 365">Fee APR 24h</th>
+              <th class="num" title="7-day volume × LP fee / TVL × 365/7">Fee APR 7d</th>
+              <th class="num">Age</th><th>Risk</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <details class="assumptions">
+        <summary>Fee assumptions per DEX (used when the fee can't be read on-chain or from the API)</summary>
+        <table id="assumptionTable"><thead><tr><th>DEX</th><th class="num">Swap fee</th><th class="num">LP share</th><th>Note</th></tr></thead><tbody></tbody></table>
+      </details>
+      <div class="attribution">On-chain data provided by <a href="https://www.geckoterminal.com/?utm_source=solana-lp-planner&utm_medium=referral" target="_blank" rel="noopener">GeckoTerminal</a> · Powered by <a href="https://www.coingecko.com/en/api/?utm_source=solana-lp-planner&utm_medium=referral" target="_blank" rel="noopener">CoinGecko API</a></div>
+    </section>
+
+    <section id="planSection" class="hidden">
+      <div class="plan-head card">
+        <div>
+          <div class="muted small" id="planDex"></div>
+          <h2 id="planTitle"></h2>
+          <div class="muted small mono" id="planAddr"></div>
+        </div>
+        <div class="plan-links">
+          <a id="dexLink" class="btn" target="_blank" rel="noopener">Open pool on DEX ↗</a>
+          <a id="gtLink" class="btn ghost" target="_blank" rel="noopener">GeckoTerminal ↗</a>
+          <button id="shareBtn" class="btn ghost">Copy plan link</button>
+        </div>
+      </div>
+
+      <div class="grid">
+        <div class="card inputs">
+          <h3>Plan</h3>
+          <label>Deposit (USD)
+            <div class="inline">
+              <input id="deposit" type="number" min="1" step="any" value="1000" />
+              <button id="useWallet" class="btn small ghost" type="button" disabled title="Connect a wallet first">Use my holdings</button>
+            </div>
+          </label>
+          <div id="holdings" class="muted small"></div>
+          <label>Backtest period</label>
+          <div class="seg" id="period">
+            <button data-days="7">7 days</button><button data-days="30" class="on">30 days</button><button data-days="90">90 days</button>
+          </div>
+          <label>Swap fee (%) <span id="feeSrc" class="badge"></span>
+            <input id="feeInput" type="number" min="0" max="10" step="0.0001" />
+          </label>
+          <label>LP share of fee (%)
+            <input id="lpShareInput" type="number" min="0" max="100" step="0.1" />
+          </label>
+          <div id="feeNote" class="muted small"></div>
+          <label class="toggle"><input type="checkbox" id="concToggle" /> Concentrated-range estimate (approximation)</label>
+          <div id="concBox" class="hidden">
+            <label>Range ± <span id="rangeVal">10</span>% around entry price
+              <input id="rangeInput" type="range" min="1" max="100" step="1" value="10" />
+            </label>
+          </div>
+          <button id="runBtn" class="btn primary wide">Run backtest</button>
+          <div id="sizing" class="sizing"></div>
+        </div>
+
+        <div class="card results">
+          <h3>Backtest result <span class="muted small" id="btWindow"></span></h3>
+          <div id="kpis" class="kpis"></div>
+          <div class="chart-box"><canvas id="valueChart" aria-label="Position value over time"></canvas></div>
+          <div class="chart-box short"><canvas id="feeChart" aria-label="Fees vs impermanent loss"></canvas></div>
+          <div id="assumptionStrip" class="assumption-strip"></div>
+          <div class="attribution">Price &amp; volume history: <a href="https://www.geckoterminal.com/?utm_source=solana-lp-planner&utm_medium=referral" target="_blank" rel="noopener">GeckoTerminal</a> OHLCV · Powered by <a href="https://www.coingecko.com/en/api/?utm_source=solana-lp-planner&utm_medium=referral" target="_blank" rel="noopener">CoinGecko API</a></div>
+        </div>
+
+        <div class="card wallet-card">
+          <h3>Your wallet</h3>
+          <div id="walletPanel" class="muted">Connect Phantom or Solflare (or watch any address, read-only) to prefill the deposit from your balances and see your position share.</div>
+        </div>
+        <div class="card risk">
+          <h3>Risk panel <span id="riskOverall" class="light"></span></h3>
+          <div id="riskSummary" class="muted"></div>
+          <ul id="riskList" class="risk-list"></ul>
+          <div class="muted small">Thresholds: TVL ≥ $1M green / ≥ $100k amber · size &lt; 1 % / &lt; 5 % of pool · fees ≥ 1.5× / ≥ 0.8× the σ²/8 IL drag · age ≥ 30 d / ≥ 7 d. Token authorities read from Solana mainnet.</div>
+          <div class="attribution">Pool metrics: <a href="https://www.coingecko.com/en/api/?utm_source=solana-lp-planner&utm_medium=referral" target="_blank" rel="noopener">Data provided by CoinGecko</a></div>
+        </div>
+
+      </div>
+    </section>
+
+    <section class="card about">
+      <h3>How the numbers are computed</h3>
+      <ul class="formulas">
+        <li><b>Fee APR</b> = volume × swap fee × LP share ÷ TVL × 365 ÷ days in window (average-LP estimate).</li>
+        <li><b>Your pool share</b> = deposit ÷ (TVL + deposit), held constant over the backtest.</li>
+        <li><b>Fees earned</b> per candle = candle volume (USD) × LP fee rate × your share; not compounded.</li>
+        <li><b>LP value</b> (full range, x·y=k) = deposit × √(p<sub>B,t</sub>·p<sub>Q,t</sub> ÷ p<sub>B,0</sub>·p<sub>Q,0</sub>); <b>HODL</b> = 50/50 at entry, never rebalanced.</li>
+        <li><b>Impermanent loss</b> = 2√r ÷ (1 + r) − 1, where r = price of base in quote at t ÷ at entry.</li>
+        <li><b>Max drawdown</b> = worst peak-to-trough fall of (LP value + fees).</li>
+        <li><b>Volatility</b> = stdev of daily log returns of the pair price × √365; expected full-range IL drag ≈ σ²/8 per year.</li>
+        <li><b>Concentrated estimate</b> (optional, approximation): range [P₀/m, P₀·m], exact CLMM position value, fees × capital efficiency 1/(1 − 1/√m) while in range, 0 outside. Treat as an upper bound.</li>
+      </ul>
+      <p class="muted small">Not modelled: swap/priority fees, rent, rebalancing, compounding, Meteora's dynamic fee (so DLMM fees are a lower bound), MEV / LVR beyond the volatility estimate, other LPs entering or leaving. Past performance does not predict future returns. Not financial advice.</p>
+    </section>
+  </main>
+
+  <footer>
+    <div>Data provided by <a href="https://www.coingecko.com/?utm_source=solana-lp-planner&utm_medium=referral" target="_blank" rel="noopener">CoinGecko</a> (on-chain data via <a href="https://www.geckoterminal.com/?utm_source=solana-lp-planner&utm_medium=referral" target="_blank" rel="noopener">GeckoTerminal</a>). Balances &amp; fee tiers read from Solana mainnet RPC.</div>
+    <div class="muted">Built for the Long Tail hackathon (CoinGecko API × Superteam) · <a href="https://github.com/test1see21-dot/solana-lp-planner" target="_blank" rel="noopener">Source on GitHub</a></div>
+  </footer>
+
+  <dialog id="walletDialog">
+    <form method="dialog" class="dlg">
+      <h3>Connect a Solana wallet</h3>
+      <p class="muted small">Read-only: the app only asks for your public key and reads balances. It never requests a signature or a transaction.</p>
+      <div id="walletList" class="wallet-list"></div>
+      <div class="divider">or watch an address (read-only)</div>
+      <div class="inline">
+        <input id="watchAddr" type="text" placeholder="Solana wallet address" />
+        <button id="watchBtn" class="btn" type="button">Watch</button>
+      </div>
+      <div class="dlg-actions"><button class="btn ghost" value="cancel">Close</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="settingsDialog">
+    <form method="dialog" class="dlg">
+      <h3>Settings</h3>
+      <label>CoinGecko API key (optional, stored only in this browser)
+        <input id="cgKey" type="password" placeholder="leave empty to use the keyless public endpoint" />
+      </label>
+      <div class="seg" id="keyKind"><button type="button" data-kind="none" class="on">Keyless (GeckoTerminal)</button><button type="button" data-kind="demo">Demo key</button><button type="button" data-kind="pro">Pro key</button></div>
+      <label>Solana RPC URL
+        <input id="rpcUrl" type="url" placeholder="https://api.mainnet-beta.solana.com" />
+      </label>
+      <button id="clearCache" class="btn small ghost" type="button">Clear cached API data</button>
+      <div class="dlg-actions"><button class="btn ghost" value="cancel">Cancel</button><button id="saveSettings" class="btn primary" value="save">Save</button></div>
+    </form>
+  </dialog>
+
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>
