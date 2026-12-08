@@ -124,6 +124,8 @@ The math lives in `src/lib/math.ts` and is checked by `src/lib/math.test.ts` (te
 
 ![Wallet connection](docs/screenshot-wallet.png)
 
+Screenshots were taken with headless Chromium (Playwright, `scripts/record_demo.py`) on the live GitHub Pages site. Because the machine that took them shares a rate-limited IP, the CoinGecko responses were fetched once and replayed from a local cache during the capture (see `scripts/pwhelpers.py`); all values are real API data from 8 Dec 2026.
+
 ## Project layout
 
 ```
@@ -142,6 +144,7 @@ scripts/*.py                             Playwright helpers used to take the scr
 ## Limitations
 
 - Keyless CoinGecko access is rate-limited (~30 requests/min per IP); loading 7-day data for 10 pools takes ~20 s on first load and is cached afterwards. A Demo/Pro key removes most of the wait.
+- When the keyless endpoint rate-limits, GeckoTerminal's HTTP 429 response carries no CORS header, so the browser console shows a CORS error for that request; the app retries with back-off and the data fills in (cached afterwards).
 - Wallet balances cover SOL and the associated token accounts of the pool's two mints (the standard account wallets use), not every token account.
 - Historical TVL is not available per day, so the fee share uses today's TVL for the whole window.
 - Not financial advice. Past fees and price moves do not predict future returns.
